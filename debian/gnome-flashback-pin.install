@@ -1,0 +1,6 @@
+src/pin-check usr/libexec/flashback-pin
+src/pin-set usr/libexec/flashback-pin
+src/flashback-pin-settings usr/bin
+src/io.github.blue_panels.FlashbackPin.desktop usr/share/applications
+src/pam/gnome-flashback-pin etc/pam.d
+src/polkit/io.github.blue_panels.flashback-pin.policy usr/share/polkit-1/actions

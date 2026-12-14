@@ -1,0 +1,40 @@
+Source: flashback-pin
+Section: gnome
+Priority: optional
+Maintainer: Ilia Maslakov <il.smind@gmail.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/blue-panels/flashback-pin
+Vcs-Git: https://github.com/blue-panels/flashback-pin.git
+Vcs-Browser: https://github.com/blue-panels/flashback-pin
+
+Package: gnome-flashback-pin
+Architecture: all
+# gnome-flashback-pin-support is provided only by the patched gnome-flashback
+# of the same PPA: an unpatched gnome-flashback cannot replace it while this
+# package is installed. The number is the version of the pin.conf and
+# pin-state formats and of the PAM service contract.
+Depends: gnome-flashback-pin-support (>= 1),
+         libpam-modules,
+         libpam-runtime,
+         openssl,
+         pkexec,
+         python3,
+         python3-gi,
+         gir1.2-gtk-3.0,
+         ${misc:Depends}
+Recommends: gnome-session-flashback
+Description: PIN unlock for the GNOME Flashback lock screen
+ Unlocks the GNOME Flashback lock screen with a short numeric PIN, checked as
+ soon as all its digits are typed, with no Enter. The account password keeps
+ working on the lock screen too.
+ .
+ After a number of wrong PINs, or when the password was not entered for a
+ given number of hours, the lock screen takes the password only; the PAM
+ service itself refuses the PIN then. The login screen, sudo, terminals and
+ SSH always need the password.
+ .
+ This package holds the PAM service, the PIN checker and the settings window
+ "Screen Unlock Settings". The lock screen part is the patched gnome-flashback
+ from the same archive.

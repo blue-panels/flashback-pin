@@ -1,0 +1,11 @@
+#%PAM-1.0
+# gnome-flashback lock screen with PIN (pin-auto-submit.diff): PIN or password.
+# The dialog uses this service only while a PIN is allowed; after too many
+# wrong PINs, or when the password is due, it uses "gnome-flashback", which
+# takes the password only. The PIN check runs as the user: see pin-check.
+auth    [success=done default=ignore]   pam_exec.so quiet expose_authtok /usr/libexec/flashback-pin/pin-check
+auth    [success=1 default=ignore]      pam_unix.so try_first_pass
+auth    requisite                       pam_deny.so
+auth    required                        pam_permit.so
+auth    optional                        pam_gnome_keyring.so
+@include common-account

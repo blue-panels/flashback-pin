@@ -1,0 +1,23 @@
+#!/bin/bash
+# Check a lock screen PIN. Run by pam_exec with expose_authtok, as the user
+# whose screen is locked: the PIN comes on stdin, the user in PAM_USER.
+# Exit 0 when it matches the hash in /etc/security/pin.d/<user>.
+#   auth [success=done default=ignore] pam_exec.so quiet expose_authtok /usr/libexec/flashback-pin/pin-check
+# An optional argument names another directory (tests only).
+set -u
+dir=${1:-/etc/security/pin.d}
+user=${PAM_USER:-}
+
+[[ "$user" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]] || exit 1
+
+IFS= read -r -d '' pin || true
+pin=${pin%$'\n'}
+# a password typed into the same field is not a PIN: no hashing, no log
+[[ "$pin" =~ ^[0-9]{4,12}$ ]] || exit 1
+
+IFS= read -r stored < "$dir/$user" 2>/dev/null || exit 1
+[[ "$stored" =~ ^\$6\$([./A-Za-z0-9]{1,16})\$[./A-Za-z0-9]{86}$ ]] || exit 1
+salt=${BASH_REMATCH[1]}
+
+calc=$(printf '%s\n' "$pin" | /usr/bin/openssl passwd -6 -salt "$salt" -stdin) || exit 1
+[ "$calc" = "$stored" ]

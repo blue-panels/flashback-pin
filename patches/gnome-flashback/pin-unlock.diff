@@ -1,0 +1,625 @@
+Description: PIN unlock for the lock screen
+ A separate numeric PIN unlocks the screen, submitted as soon as all digits
+ are typed; the password still works there too.
+ .
+ Settings: ~/.config/gnome-flashback/pin.conf [PIN] enabled, length,
+ max-attempts, password-hours. State: ~/.local/state/gnome-flashback/pin-state.
+ .
+ Before each PAM transaction the dialog picks the service:
+  - gnome-flashback-pin (PIN checked by pam_exec
+    /usr/libexec/flashback-pin/pin-check against /etc/security/pin.d/<user>,
+    or the password) while a PIN is allowed;
+  - gnome-flashback (password only) after max-attempts wrong PINs, when the
+    password was last entered more than password-hours ago, or when the
+    attempt counter cannot be written.
+ Attempts are counted before the response is sent, so cancelling during the
+ PAM fail delay does not give one back.
+Author: Ilia Maslakov
+Forwarded: not-needed
+---
+--- a/gnome-flashback/libscreensaver/gf-auth.h	2026-12-14 22:52:13.747229306 +0100
++++ b/gnome-flashback/libscreensaver/gf-auth.h	2026-12-14 22:52:13.761897382 +0100
+@@ -50,6 +50,9 @@
+ void      gf_auth_set_response    (GfAuth     *self,
+                                    const char *response);
+ 
++void      gf_auth_set_service     (GfAuth     *self,
++                                   const char *service);
++
+ void      gf_auth_verify          (GfAuth     *self);
+ 
+ void      gf_auth_cancel          (GfAuth     *self);
+--- a/gnome-flashback/libscreensaver/gf-auth.c	2026-12-14 22:52:13.744884406 +0100
++++ b/gnome-flashback/libscreensaver/gf-auth.c	2026-12-14 23:56:03.012862178 +0100
+@@ -44,6 +44,7 @@
+ 
+   char         *username;
+   char         *display;
++  char         *service;
+ 
+   GTask        *task;
+ 
+@@ -302,6 +303,7 @@
+   struct pam_conv conv;
+   pam_handle_t *handle;
+   int status;
++  char *service;
+ 
+   if (g_task_return_error_if_cancelled (task))
+     return;
+@@ -313,7 +315,12 @@
+ 
+   handle = NULL;
+ 
+-  status = pam_start ("gnome-flashback", self->username, &conv, &handle);
++  g_mutex_lock (&self->mutex);
++  service = g_strdup (self->service != NULL ? self->service : "gnome-flashback");
++  g_mutex_unlock (&self->mutex);
++
++  status = pam_start (service, self->username, &conv, &handle);
++  g_free (service);
+ 
+   if (status != PAM_SUCCESS)
+     {
+@@ -496,6 +503,7 @@
+   self = GF_AUTH (object);
+ 
+   g_clear_pointer (&self->username, g_free);
++  g_clear_pointer (&self->service, g_free);
+   g_clear_pointer (&self->display, g_free);
+ 
+   g_clear_pointer (&self->response, g_free);
+@@ -643,6 +651,17 @@
+   g_mutex_unlock (&self->mutex);
+ }
+ 
++void
++gf_auth_set_service (GfAuth     *self,
++                     const char *service)
++{
++  /* read by the PAM thread when a transaction starts */
++  g_mutex_lock (&self->mutex);
++  g_free (self->service);
++  self->service = g_strdup (service);
++  g_mutex_unlock (&self->mutex);
++}
++
+ void
+ gf_auth_verify (GfAuth *self)
+ {
+--- a/gnome-flashback/libscreensaver/gf-unlock-dialog.c	2026-12-14 08:21:16.617290508 +0100
++++ b/gnome-flashback/libscreensaver/gf-unlock-dialog.c	2026-12-15 00:12:27.314722276 +0100
+@@ -22,6 +22,9 @@
+ 
+ #include <gdm/gdm-user-switching.h>
+ #include <glib/gi18n.h>
++#include <glib/gstdio.h>
++#include <string.h>
++#include <unistd.h>
+ 
+ #include "dbus/gf-dm-seat-gen.h"
+ #include "gf-auth.h"
+@@ -69,6 +72,10 @@
+   guint           shake_timeout_id;
+ 
+   guint           reset_timeout_id;
++
++  gboolean        pin_service;     /* current transaction accepts a PIN */
++  gboolean        pin_submitted;   /* last response looked like a PIN */
++  char           *pin_reason;      /* why the password is required */
+ };
+ 
+ enum
+@@ -83,6 +90,353 @@
+ 
+ G_DEFINE_TYPE (GfUnlockDialog, gf_unlock_dialog, GTK_TYPE_BOX)
+ 
++/* --- PIN mode -------------------------------------------------------
++ * Settings (~/.config/gnome-flashback/pin.conf, group [PIN]):
++ *   enabled=true|false
++ *   length=N            digits; the PIN is submitted without Enter
++ *   max-attempts=N      wrong PINs before the password is required (0 = no limit)
++ *   password-hours=N    require the password when it was last entered
++ *                       more than N hours ago (0 = never)
++ * State (~/.local/state/gnome-flashback/pin-state, group [State]):
++ *   failures, locked (password required), last-password (unix time)
++ *
++ * The PIN itself is checked by PAM: the PAM service gnome-flashback-pin
++ * accepts the PIN (pam_exec + PIN_CHECK, hash in PIN_DIR/<user>) or the
++ * password, gnome-flashback only the password. The dialog picks the service before each transaction, so a
++ * PIN is refused by PAM itself once the password is required.
++ */
++
++#define PIN_PAM_SERVICE "gnome-flashback-pin"
++#define PASSWORD_PAM_SERVICE "gnome-flashback"
++#define PIN_CHECK "/usr/libexec/flashback-pin/pin-check"
++#define PIN_DIR "/etc/security/pin.d"
++
++/* Set when the attempt counter could not be written: a PIN is then never
++ * accepted again by this process, it must not fail open. */
++static gboolean pin_save_failed;
++
++typedef struct
++{
++  gboolean enabled;
++  guint    length;
++  guint    max_attempts;
++  guint    password_hours;
++} PinConfig;
++
++typedef struct
++{
++  guint    failures;
++  gboolean locked;
++  gint64   last_password;
++} PinState;
++
++/* The session starts after a password login in GDM. */
++static gint64 pin_session_start;
++
++__attribute__((constructor)) static void
++pin_record_session_start (void)
++{
++  pin_session_start = g_get_real_time () / G_USEC_PER_SEC;
++}
++
++/* The strings are not in gnome-flashback's catalog: English, and Russian
++ * for a Russian locale. */
++static gboolean
++pin_lang_ru (void)
++{
++  return g_str_has_prefix (g_get_language_names ()[0], "ru");
++}
++
++#define PIN_TR(en, ru) (pin_lang_ru () ? (ru) : (en))
++
++static gint64
++pin_now (void)
++{
++  return g_get_real_time () / G_USEC_PER_SEC;
++}
++
++static guint
++pin_key_file_get_uint (GKeyFile   *kf,
++                       const char *group,
++                       const char *key,
++                       guint       fallback,
++                       guint       max)
++{
++  GError *error;
++  gint value;
++
++  error = NULL;
++  value = g_key_file_get_integer (kf, group, key, &error);
++
++  if (error != NULL)
++    {
++      g_error_free (error);
++      return fallback;
++    }
++
++  if (value < 0)
++    return fallback;
++
++  return MIN ((guint) value, max);
++}
++
++static void
++pin_config_load (PinConfig *config)
++{
++  GKeyFile *kf;
++  char *path;
++
++  config->enabled = FALSE;
++  config->length = 4;
++  config->max_attempts = 3;
++  config->password_hours = 72;
++
++  kf = g_key_file_new ();
++  path = g_build_filename (g_get_user_config_dir (),
++                           "gnome-flashback", "pin.conf", NULL);
++
++  if (g_key_file_load_from_file (kf, path, G_KEY_FILE_NONE, NULL))
++    {
++      config->enabled = g_key_file_get_boolean (kf, "PIN", "enabled", NULL);
++      config->length = pin_key_file_get_uint (kf, "PIN", "length", 4, 64);
++      config->max_attempts = pin_key_file_get_uint (kf, "PIN", "max-attempts",
++                                                    3, 1000);
++      config->password_hours = pin_key_file_get_uint (kf, "PIN",
++                                                      "password-hours",
++                                                      72, 100000);
++    }
++
++  if (config->length == 0)
++    config->enabled = FALSE;
++
++  g_free (path);
++  g_key_file_free (kf);
++}
++
++static char *
++pin_state_path (void)
++{
++  return g_build_filename (g_get_user_state_dir (),
++                           "gnome-flashback", "pin-state", NULL);
++}
++
++static void
++pin_state_load (PinState *state)
++{
++  GKeyFile *kf;
++  char *path;
++
++  state->failures = 0;
++  state->locked = FALSE;
++  state->last_password = 0;
++
++  kf = g_key_file_new ();
++  path = pin_state_path ();
++
++  if (g_key_file_load_from_file (kf, path, G_KEY_FILE_NONE, NULL))
++    {
++      state->failures = pin_key_file_get_uint (kf, "State", "failures",
++                                               0, 100000);
++      state->locked = g_key_file_get_boolean (kf, "State", "locked", NULL);
++      state->last_password = g_key_file_get_int64 (kf, "State",
++                                                   "last-password", NULL);
++    }
++
++  g_free (path);
++  g_key_file_free (kf);
++}
++
++/* The PIN checker is installed and this user has a PIN. */
++static gboolean
++pin_is_usable (void)
++{
++  char *path;
++  gboolean usable;
++
++  if (!g_file_test (PIN_CHECK, G_FILE_TEST_IS_EXECUTABLE))
++    return FALSE;
++
++  path = g_build_filename (PIN_DIR, g_get_user_name (), NULL);
++  usable = g_access (path, R_OK) == 0;
++  g_free (path);
++
++  return usable;
++}
++
++static gboolean
++pin_state_save (const PinState *state)
++{
++  GKeyFile *kf;
++  char *path;
++  char *dir;
++  gboolean saved;
++
++  kf = g_key_file_new ();
++  path = pin_state_path ();
++  dir = g_path_get_dirname (path);
++
++  g_key_file_set_uint64 (kf, "State", "failures", state->failures);
++  g_key_file_set_boolean (kf, "State", "locked", state->locked);
++  g_key_file_set_int64 (kf, "State", "last-password", state->last_password);
++
++  g_mkdir_with_parents (dir, 0700);
++  saved = g_key_file_save_to_file (kf, path, NULL);
++
++  g_free (dir);
++  g_free (path);
++  g_key_file_free (kf);
++
++  if (!saved)
++    pin_save_failed = TRUE;
++
++  return saved;
++}
++
++/* NULL when a PIN may be used, else why the password is required. */
++static char *
++pin_password_reason (const PinConfig *config)
++{
++  PinState state;
++  char *pin_file;
++  gint64 last;
++
++  if (!config->enabled)
++    return g_strdup ("");
++
++  pin_file = g_build_filename ("/etc", "pam.d", PIN_PAM_SERVICE, NULL);
++  if (!g_file_test (pin_file, G_FILE_TEST_EXISTS))
++    {
++      g_free (pin_file);
++      return g_strdup ("");
++    }
++  g_free (pin_file);
++
++  /* no module or no PIN: password only, without the "PIN" wording */
++  if (!pin_is_usable ())
++    return g_strdup ("");
++
++  if (pin_save_failed)
++    return g_strdup (PIN_TR ("Could not save the attempt counter. Enter your password.",
++                             "Не удалось записать счётчик попыток. Введите пароль."));
++
++  pin_state_load (&state);
++
++  if (state.locked ||
++      (config->max_attempts > 0 && state.failures >= config->max_attempts))
++    return g_strdup (PIN_TR ("Too many wrong PINs. Enter your password.",
++                             "Слишком много неверных PIN-кодов. Введите пароль."));
++
++  last = MAX (state.last_password, pin_session_start);
++
++  if (config->password_hours > 0 &&
++      pin_now () - last >= (gint64) config->password_hours * 3600)
++    return pin_lang_ru ()
++      ? g_strdup_printf ("Пароль не вводился больше %u ч. Введите пароль.",
++                         config->password_hours)
++      : g_strdup_printf ("The password was last entered more than %u h ago. "
++                         "Enter your password.",
++                         config->password_hours);
++
++  return NULL;
++}
++
++static void set_message (GfUnlockDialog *self, const char *message);
++
++/* Called before every PAM transaction. */
++static void
++pin_choose_service (GfUnlockDialog *self)
++{
++  PinConfig config;
++  char *reason;
++
++  pin_config_load (&config);
++  reason = pin_password_reason (&config);
++
++  self->pin_service = reason == NULL;
++  g_free (self->pin_reason);
++  self->pin_reason = (reason != NULL && *reason != '\0') ? reason : NULL;
++  if (self->pin_reason == NULL)
++    g_free (reason);
++
++  gf_auth_set_service (self->auth,
++                       self->pin_service ? PIN_PAM_SERVICE
++                                         : PASSWORD_PAM_SERVICE);
++
++  if (self->pin_reason != NULL)
++    set_message (self, NULL);
++}
++
++static gboolean
++pin_text_is_pin (const PinConfig *config,
++                 const char      *text)
++{
++  const char *p;
++
++  if (strlen (text) != config->length)
++    return FALSE;
++
++  for (p = text; *p != '\0'; p++)
++    if (!g_ascii_isdigit (*p))
++      return FALSE;
++
++  return TRUE;
++}
++
++/* Counted before the response goes to PAM: a transaction cancelled while
++ * PAM is still busy (Escape during the fail delay) must not give the attempt
++ * back. FALSE when the counter could not be written. */
++static gboolean
++pin_count_attempt (void)
++{
++  PinConfig config;
++  PinState state;
++
++  pin_config_load (&config);
++  if (!config.enabled || config.max_attempts == 0)
++    return TRUE;
++
++  pin_state_load (&state);
++  state.failures++;
++
++  if (state.failures >= config.max_attempts)
++    state.locked = TRUE;
++
++  return pin_state_save (&state);
++}
++
++static void
++pin_auth_done (GfUnlockDialog *self,
++               gboolean        verified)
++{
++  PinConfig config;
++  PinState state;
++
++  /* failures were counted on submit */
++  if (!verified)
++    return;
++
++  pin_config_load (&config);
++  if (!config.enabled)
++    return;
++
++  pin_state_load (&state);
++  state.failures = 0;
++
++  if (!self->pin_service || !self->pin_submitted)
++    {
++      /* the password was entered */
++      state.locked = FALSE;
++      state.last_password = pin_now ();
++    }
++  else if (config.max_attempts > 0 && state.locked)
++    {
++      /* the PIN succeeded on the last allowed attempt */
++      state.locked = FALSE;
++    }
++
++  pin_state_save (&state);
++}
++
+ static void
+ set_sensitive (GfUnlockDialog *self,
+                gboolean        sensitive)
+@@ -96,8 +450,8 @@
+ set_message (GfUnlockDialog *self,
+              const char     *message)
+ {
+-  if (message == NULL)
+-    message = "";
++  if (message == NULL || *message == '\0')
++    message = self->pin_reason != NULL ? self->pin_reason : "";
+ 
+   gtk_label_set_text (GTK_LABEL (self->message_label), message);
+ }
+@@ -293,6 +647,9 @@
+   set_sensitive (self, FALSE);
+ }
+ 
++static void prompt_entry_changed_cb (GtkEditable    *editable,
++                                     GfUnlockDialog *self);
++
+ static void
+ enable_prompt (GfUnlockDialog *self,
+                const char     *message,
+@@ -302,6 +659,9 @@
+ 
+   g_debug ("Setting prompt to: %s", message);
+ 
++  if (self->pin_service)
++    message = PIN_TR ("PIN or password:", "PIN или пароль:");
++
+   markup = g_strdup_printf ("<b><big>%s</big></b>", message);
+   gtk_label_set_markup (GTK_LABEL (self->prompt_label), markup);
+   gtk_widget_show (self->prompt_label);
+@@ -316,6 +676,9 @@
+   gtk_widget_grab_default (self->unlock_button);
+ 
+   cancel_timeout_restart (self);
++
++  /* a PIN typed before PAM asked for it */
++  prompt_entry_changed_cb (GTK_EDITABLE (self->prompt_entry), self);
+ }
+ 
+ static void
+@@ -346,6 +709,52 @@
+   return FALSE;
+ }
+ 
++static void
++unlock_button_clicked_cb (GtkButton      *button,
++                          GfUnlockDialog *self);
++
++static gboolean
++pin_auto_submit_cb (gpointer user_data)
++{
++  GfUnlockDialog *self;
++  PinConfig config;
++  const char *text;
++
++  self = GF_UNLOCK_DIALOG (user_data);
++
++  if (self->auth == NULL || !self->pin_service)
++    return G_SOURCE_REMOVE;
++
++  pin_config_load (&config);
++  text = gtk_entry_get_text (GTK_ENTRY (self->prompt_entry));
++
++  if (config.enabled &&
++      pin_text_is_pin (&config, text) &&
++      gtk_widget_is_sensitive (self->prompt_entry) &&
++      gf_auth_awaits_response (self->auth))
++    unlock_button_clicked_cb (GTK_BUTTON (self->unlock_button), self);
++
++  return G_SOURCE_REMOVE;
++}
++
++static void
++prompt_entry_changed_cb (GtkEditable    *editable,
++                         GfUnlockDialog *self)
++{
++  PinConfig config;
++
++  if (!self->pin_service)
++    return;
++
++  pin_config_load (&config);
++  if (!config.enabled ||
++      !pin_text_is_pin (&config, gtk_entry_get_text (GTK_ENTRY (editable))))
++    return;
++
++  g_idle_add_full (G_PRIORITY_DEFAULT_IDLE, pin_auto_submit_cb,
++                   g_object_ref (self), g_object_unref);
++}
++
+ static GtkWidget *
+ create_page_one_content (GfUnlockDialog *self)
+ {
+@@ -400,6 +809,10 @@
+                     G_CALLBACK (prompt_entry_button_press_event_cb),
+                     NULL);
+ 
++  g_signal_connect (self->prompt_entry, "changed",
++                    G_CALLBACK (prompt_entry_changed_cb),
++                    self);
++
+   return hbox;
+ }
+ 
+@@ -470,6 +883,19 @@
+ 
+       text = gtk_entry_get_text (GTK_ENTRY (self->prompt_entry));
+ 
++      {
++        PinConfig config;
++
++        pin_config_load (&config);
++        self->pin_submitted = self->pin_service &&
++                              pin_text_is_pin (&config, text);
++      }
++
++      /* an attempt that cannot be counted is not sent: an empty response
++       * fails, and the next transaction asks for the password */
++      if (self->pin_service && !pin_count_attempt ())
++        text = "";
++
+       gf_auth_set_response (self->auth, text);
+     }
+ 
+@@ -610,6 +1036,7 @@
+   disable_prompt (self);
+   set_busy (self);
+ 
++  pin_choose_service (self);
+   gf_auth_verify (self->auth);
+ }
+ 
+@@ -679,6 +1106,8 @@
+                   const char     *message,
+                   GfUnlockDialog *self)
+ {
++  pin_auth_done (self, verified);
++
+   if (verified)
+     {
+       g_signal_emit (self,
+@@ -765,6 +1194,7 @@
+                                              G_CALLBACK (auth_complete_cb),
+                                              self);
+ 
++  pin_choose_service (self);
+   gf_auth_verify (self->auth);
+ }
+ 
+@@ -810,6 +1240,8 @@
+ 
+   self = GF_UNLOCK_DIALOG (object);
+ 
++  g_clear_pointer (&self->pin_reason, g_free);
++
+   if (self->keymap_state_changed_id != 0)
+     {
+       GdkDisplay *display;

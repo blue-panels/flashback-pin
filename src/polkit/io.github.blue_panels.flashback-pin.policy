@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>flashback-pin</vendor>
+  <vendor_url>https://github.com/blue-panels/flashback-pin</vendor_url>
+  <!-- Each user sets only their own PIN (pin-set takes the user from
+       PKEXEC_UID), so the user's own password is enough. -->
+  <action id="io.github.blue_panels.flashback-pin.set">
+    <description>Change the lock screen PIN</description>
+    <description xml:lang="ru">Смена PIN-кода экрана блокировки</description>
+    <message>Authentication is required to change your lock screen PIN</message>
+    <message xml:lang="ru">Для смены PIN-кода экрана блокировки нужен ваш пароль</message>
+    <icon_name>dialog-password</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/flashback-pin/pin-set</annotate>
+  </action>
+</policyconfig>

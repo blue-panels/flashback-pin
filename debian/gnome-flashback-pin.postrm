@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+# The PIN hashes of every user. Kept on remove, so that reinstalling brings
+# the PINs back; gone on purge.
+if [ "$1" = purge ]; then
+    rm -rf /etc/security/pin.d
+fi
+
+#DEBHELPER#

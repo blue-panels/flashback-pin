@@ -1,0 +1,9 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+# pin-check and pin-set are run by pam_exec and pkexec: dh_fixperms only
+# knows the bin directories.
+execute_after_dh_fixperms:
+	chmod 0755 debian/gnome-flashback-pin/usr/libexec/flashback-pin/*

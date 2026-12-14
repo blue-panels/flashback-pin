@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Screen Unlock Settings
+Name[ru]=Настройка разблокировки
+Comment=Unlock the screen with a PIN, no Enter; when to ask for the password
+Comment[ru]=PIN на экране блокировки без Enter; когда требовать пароль
+Exec=flashback-pin-settings
+Icon=dialog-password
+Categories=Settings;DesktopSettings;GTK;
+Keywords=pin;lock;unlock;password;пин;пароль;блокировка;
+OnlyShowIn=GNOME-Flashback;
+StartupNotify=true

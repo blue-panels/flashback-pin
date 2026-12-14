@@ -1,0 +1,37 @@
+#!/bin/bash
+# Set or remove the lock screen PIN of the user who called pkexec.
+#   pkexec /usr/libexec/flashback-pin/pin-set set      (PIN on stdin)
+#   pkexec /usr/libexec/flashback-pin/pin-set remove
+# The hash goes to /etc/security/pin.d/<user>, root:<user's group> 0640:
+# the lock screen runs as the user and reads it, nobody else can.
+set -euo pipefail
+umask 077
+
+dir=/etc/security/pin.d
+
+[ "$(id -u)" = 0 ] && [ -n "${PKEXEC_UID:-}" ] || { echo "run via pkexec" >&2; exit 1; }
+user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+[[ "$user" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]] || { echo "bad user" >&2; exit 1; }
+group=$(id -gn "$user")
+
+install -d -o root -g root -m 755 "$dir"
+
+case "${1:-}" in
+  set)
+    IFS= read -r pin || true
+    [[ "$pin" =~ ^[0-9]{4,12}$ ]] || { echo "PIN: 4-12 digits" >&2; exit 2; }
+    hash=$(printf '%s\n' "$pin" | openssl passwd -6 -stdin)
+    tmp=$(mktemp "$dir/.$user.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    printf '%s\n' "$hash" > "$tmp"
+    chown root:"$group" "$tmp"
+    chmod 640 "$tmp"
+    mv -f "$tmp" "$dir/$user"
+    trap - EXIT
+    ;;
+  remove)
+    rm -f "$dir/$user"
+    ;;
+  *)
+    echo "usage: $0 set|remove" >&2; exit 2 ;;
+esac

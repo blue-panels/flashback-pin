@@ -1,0 +1,95 @@
+name: ppa
+
+# Builds the source packages of every series in PPA_SERIES and uploads them to
+# the PPA. A tag v* publishes. A manual run is a rehearsal unless it asks to
+# publish: a PPA keeps every version it has ever accepted, so an accidental
+# upload cannot be taken back.
+#
+# Repository settings:
+#   secret   PPA_GPG_KEY  armored secret key registered in Launchpad, with no
+#                         passphrase; it should exist only to sign uploads
+#   variable PPA_SERIES   series with their Ubuntu versions, space separated,
+#                         e.g. "resolute:26.04 noble:24.04" (default:
+#                         resolute:26.04)
+#   variable PPA_TARGET   dput target (default: ppa:bluepanels/flashback-pin)
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build, e.g. 1.0.0 (default: the newest v* tag)'
+        required: false
+      upload_to_ppa:
+        description: 'Upload to the PPA, not just rehearse'
+        type: boolean
+        default: false
+      ppa_revision:
+        description: 'Revision of the upload; raise it to upload the same version again'
+        default: '1'
+
+permissions:
+  contents: read
+
+jobs:
+  ppa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dput dpkg-dev debhelper
+
+      - name: Pick the version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if test "$GITHUB_REF_TYPE" = tag; then
+              version=${GITHUB_REF_NAME#v}
+          elif test -n "$INPUT_VERSION"; then
+              version=$INPUT_VERSION
+          else
+              version=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null | sed 's/^v//')
+          fi
+          test -n "$version" || { echo "no version: tag a release first" >&2; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "building $version"
+
+      - name: Import the upload key
+        env:
+          PPA_GPG_KEY: ${{ secrets.PPA_GPG_KEY }}
+        run: |
+          test -n "$PPA_GPG_KEY" || { echo "PPA_GPG_KEY is not set" >&2; exit 1; }
+          printf '%s\n' "$PPA_GPG_KEY" | gpg --batch --quiet --import
+          # This key exists only to sign PPA uploads, so it is the only one here.
+          key=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
+          test -n "$key" || { echo "no secret key was imported" >&2; exit 1; }
+          echo "SIGN_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Build and upload the source packages
+        env:
+          PPA: ${{ vars.PPA_TARGET || 'ppa:bluepanels/flashback-pin' }}
+          SERIES: ${{ vars.PPA_SERIES || 'resolute:26.04' }}
+          REQUESTED: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_to_ppa }}
+          PPA_REVISION: ${{ inputs.ppa_revision || '1' }}
+        run: |
+          if test "$REQUESTED" = true; then
+              upload=yes
+          else
+              upload=no
+              echo "rehearsal: building and signing, not uploading to $PPA"
+          fi
+          UPLOAD="$upload" packaging/ppa-source.sh "$VERSION" $SERIES
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ppa-source
+          path: dist/ppa/*
+          overwrite: true

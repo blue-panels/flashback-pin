@@ -10,8 +10,9 @@
 #
 # flashback-pin is native: its version is VERSION~ubuntuUBUNTU_VERSION.N, so a
 # newer series sorts above an older one. gnome-flashback is Ubuntu's source of
-# that series with the patch on top, see fetch-gnome-flashback.sh; its upload
-# carries the orig tarball (-sa), which the PPA does not have yet.
+# that series with the patch on top, see fetch-gnome-flashback.sh. Its upload
+# leaves the orig tarball out (-sd): Launchpad takes Ubuntu's own from the
+# primary archive, and a second copy of that file could only conflict with it.
 #
 # Environment:
 #   PPA          dput target, such as ppa:bluepanels/flashback-pin; needed with
@@ -82,7 +83,7 @@ for spec in "$@"; do
     # gnome-flashback with the patch
     gf=$(DEB_DISTRIBUTION=$distribution PPA_REVISION=$revision \
         "$root/packaging/fetch-gnome-flashback.sh" "$series" "$version" "$stage/$series/gf")
-    (cd "$gf" && dpkg-buildpackage -S -sa -d -nc $sign) >&2
+    (cd "$gf" && dpkg-buildpackage -S -sd -d -nc $sign) >&2
 
     # what each upload consists of: the .changes and the files it lists
     for changes in "$stage/$series"/*_source.changes "$stage/$series"/gf/*_source.changes; do

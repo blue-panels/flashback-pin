@@ -3,8 +3,8 @@
 PIN unlock for the GNOME Flashback lock screen, like the PIN of Windows Hello
 or of a phone:
 
-- a short numeric PIN unlocks the locked screen, checked as soon as all its
-  digits are typed, with no Enter; the account password works there too;
+- a short numeric PIN unlocks the locked screen, submitted automatically as
+  soon as all its digits are typed; the account password works there too;
 - after 3 wrong PINs (configurable) only the password is accepted, until it is
   entered; closing the unlock dialog does not give an attempt back;
 - the password is required again when it was not entered for 72 hours
@@ -64,9 +64,14 @@ UPLOAD=yes PPA=ppa:bluepanels/flashback-pin packaging/ppa-source.sh 1.0.0 resolu
 ```
 
 A release is an annotated tag: its message becomes the changelog entry.
+Pushing the tag runs the `ppa` workflow, which builds the series of the
+repository variable `PPA_SERIES` (default `resolute:26.04`) and uploads them,
+signed with the secret `PPA_GPG_KEY`. Run by hand, the workflow rehearses
+unless asked to upload.
 
 ```sh
 git tag -a v1.0.0 -m "First release."
+git push origin v1.0.0
 ```
 
 `packaging/fetch-gnome-flashback.sh` takes the `gnome-flashback` source Ubuntu

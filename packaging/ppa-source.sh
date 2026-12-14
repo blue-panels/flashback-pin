@@ -84,9 +84,12 @@ for spec in "$@"; do
         "$root/packaging/fetch-gnome-flashback.sh" "$series" "$version" "$stage/$series/gf")
     (cd "$gf" && dpkg-buildpackage -S -sa -d -nc $sign) >&2
 
-    for f in "$stage/$series"/*.dsc "$stage/$series"/*.tar.* "$stage/$series"/*_source.* \
-             "$stage/$series"/gf/*.dsc "$stage/$series"/gf/*.tar.* "$stage/$series"/gf/*_source.*; do
-        test -f "$f" && cp "$f" "$outdir/"
+    # what each upload consists of: the .changes and the files it lists
+    for changes in "$stage/$series"/*_source.changes "$stage/$series"/gf/*_source.changes; do
+        dir=$(dirname "$changes")
+        cp "$changes" "$outdir/"
+        sed -n '/^Files:/,/^[^ ]/s/^ [0-9a-f]\{32\} [0-9]* [^ ]* [^ ]* //p' "$changes" \
+            | while read -r f; do cp "$dir/$f" "$outdir/"; done
     done
 
     if test "${UPLOAD:-}" = yes; then

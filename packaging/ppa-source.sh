@@ -45,12 +45,14 @@ if test "${UPLOAD:-}" = yes; then
     command -v dput >/dev/null || die "dput is missing (install dput)"
 fi
 
+# --force-sign: dpkg-buildpackage leaves an UNRELEASED build unsigned, and a
+# rehearsal from an untagged tree is exactly the run that should prove the key.
 if test "${NOSIGN:-}" = yes; then
     sign="-us -uc"
 elif test -n "${SIGN_KEY:-}"; then
-    sign="--sign-key=$SIGN_KEY"
+    sign="--force-sign --sign-key=$SIGN_KEY"
 else
-    sign=
+    sign=--force-sign
 fi
 
 if git -C "$root" rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
